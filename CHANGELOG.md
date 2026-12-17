@@ -1,3 +1,9 @@
+## 0.4.3-p4
+iOS: messages are now received from all subscribed conversations, not only the last one
+iOS: unsubscribing from a conversation no longer stops the others from receiving messages
+iOS: subscribing to a conversation no longer emits a `status` event on `onMessageReceived`
+iOS: events for added and deleted messages now include the `conversationId`
+
 ## 0.4.3-p3
 New parameter at init to enable/disable console prints
 

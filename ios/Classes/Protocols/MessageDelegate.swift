@@ -6,6 +6,6 @@
 //
 
 protocol MessageDelegate: AnyObject {
-    func onMessageUpdate(message: [String: Any],  messageSubscriptionId : String)
+    func onMessageUpdate(message: [String: Any])
     func onSynchronizationChanged(status: [String: Any])
 }

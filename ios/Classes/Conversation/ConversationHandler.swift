@@ -14,7 +14,8 @@ class ConversationsHandler: NSObject, TwilioConversationsClientDelegate {
     weak var clientDelegate: ClientDelegate?
     var isSubscribe:Bool?
     var conversationId : String?
-    public var messageSubscriptionId: String = ""
+    /// SIDs of every conversation Flutter is currently subscribed to.
+    var subscribedConversationIds: Set<String> = []
     var tokenEventSink: FlutterEventSink?
     
       func conversationsClient(_ client: TwilioConversationsClient, conversation: TCHConversation, messageDeleted message: TCHMessage) {
@@ -30,7 +31,7 @@ class ConversationsHandler: NSObject, TwilioConversationsClientDelegate {
             updatedMessage["conversationId"] = conversation.sid ?? ""
             updatedMessage["message"] = dictionary
 
-            self.messageDelegate?.onMessageUpdate(message: updatedMessage, messageSubscriptionId: self.messageSubscriptionId)
+            self.messageDelegate?.onMessageUpdate(message: updatedMessage)
         }
     
     //    MARK: raw
@@ -83,7 +84,7 @@ class ConversationsHandler: NSObject, TwilioConversationsClientDelegate {
                 }
                 
                 
-                self.messageDelegate?.onMessageUpdate(message: updatedMessage, messageSubscriptionId: self.messageSubscriptionId)
+                self.messageDelegate?.onMessageUpdate(message: updatedMessage)
                 
                 //                print("lastReadIndex \(conversation.lastMessageIndex)")
                 
