@@ -3,45 +3,56 @@ import UIKit
 import Foundation
 import TwilioConversationsClient
 
-public class TwilioConversationSdkPlugin: NSObject, FlutterPlugin,FlutterStreamHandler  {
+private class EventStreamHandler: NSObject, FlutterStreamHandler {
+    private var eventSink: FlutterEventSink?
+    var onSinkChanged: ((FlutterEventSink?) -> Void)?
+
+    func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        self.eventSink = events
+        self.onSinkChanged?(events)
+        return nil
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        self.eventSink = nil
+        self.onSinkChanged?(nil)
+        return nil
+    }
+
+    func send(_ event: Any?) {
+        DispatchQueue.main.async { [weak self] in
+            self?.eventSink?(event)
+        }
+    }
+}
+
+public class TwilioConversationSdkPlugin: NSObject, FlutterPlugin {
     var conversationsHandler = ConversationsHandler()
-    var eventSink: FlutterEventSink?
     var localConversation: TCHConversation?
-    var tokenEventSink: FlutterEventSink?
-    private var conversationsHandlers: ConversationsHandler?
+    private let messageStreamHandler = EventStreamHandler()
+    private let synchronizationStatusStreamHandler = EventStreamHandler()
+    private let clientSynchronizationStreamHandler = EventStreamHandler()
+    private let tokenStreamHandler = EventStreamHandler()
 
     static var enableLogging: Bool = false
-    
-    public func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
-        self.eventSink = events
-        self.conversationsHandler.tokenEventSink = events
-        return nil
-    }
-    
-    public func onCancel(withArguments arguments: Any?) -> FlutterError? {
-        self.eventSink = nil
-        self.tokenEventSink = nil
-        return nil
-    }
-    //  public static func register(with registrar: FlutterPluginRegistrar) {
-    //    let channel = FlutterMethodChannel(name: "twilio_conversation_sdk", binaryMessenger: registrar.messenger())
-    //    let instance = TwilioConversationSdkPlugin()
-    //    registrar.addMethodCallDelegate(instance, channel: channel)
-    //  }
-    
+
     public static func register(with registrar: FlutterPluginRegistrar) {
         let channel = FlutterMethodChannel(name: "twilio_conversation_sdk", binaryMessenger: registrar.messenger())
         let synchronizationStatusEventChannel = FlutterEventChannel(name: "twilio_conversation_sdk/synchronizationStatusEventChannel", binaryMessenger: registrar.messenger())
         let onClientSynchronizationChangedEventChannel = FlutterEventChannel(name: "twilio_conversation_sdk/onClientSynchronizationChanged", binaryMessenger: registrar.messenger())
         let messageEventChannel = FlutterEventChannel(name: "twilio_conversation_sdk/onMessageUpdated", binaryMessenger: registrar.messenger())
         let tokenEventChannel = FlutterEventChannel(name: "twilio_conversation_sdk/onTokenStatusChange", binaryMessenger: registrar.messenger())
-        
+
         let instance = TwilioConversationSdkPlugin()
+        instance.tokenStreamHandler.onSinkChanged = { [weak instance] sink in
+            instance?.conversationsHandler.tokenEventSink = sink
+        }
+
         registrar.addMethodCallDelegate(instance, channel: channel)
-        messageEventChannel.setStreamHandler(instance)
-        synchronizationStatusEventChannel.setStreamHandler(instance)
-        tokenEventChannel.setStreamHandler(instance)
-        onClientSynchronizationChangedEventChannel.setStreamHandler(instance)
+        messageEventChannel.setStreamHandler(instance.messageStreamHandler)
+        synchronizationStatusEventChannel.setStreamHandler(instance.synchronizationStatusStreamHandler)
+        tokenEventChannel.setStreamHandler(instance.tokenStreamHandler)
+        onClientSynchronizationChangedEventChannel.setStreamHandler(instance.clientSynchronizationStreamHandler)
     }
     
     //  public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -106,11 +117,12 @@ public class TwilioConversationSdkPlugin: NSObject, FlutterPlugin,FlutterStreamH
                 TwilioConversationSdkPlugin.enableLogging = enableLog
             }
             self.conversationsHandler.clientDelegate = self
+            self.conversationsHandler.messageDelegate = self
             self.conversationsHandler.loginWithAccessToken(arguments?["accessToken"] as! String) { loginResult in
-                guard let loginResultSuccessful: Bool = loginResult?.isSuccessful else {return}
-                if(loginResultSuccessful) {
+                guard let loginResultSuccessful: Bool = loginResult?.isSuccessful else { return }
+                if loginResultSuccessful {
                     result(Strings.authenticationSuccessful)
-                }else {
+                } else {
                     result(Strings.authenticationFailed)
                 }
             }
@@ -347,11 +359,10 @@ public class TwilioConversationSdkPlugin: NSObject, FlutterPlugin,FlutterStreamH
             if let conversationId = arguments?["conversationId"] as? String {
                 conversationsHandler.messageDelegate = self
                 conversationsHandler.messageSubscriptionId = conversationId
-                //MARK: TODO
-                self.conversationsHandler.getConversationFromId(conversationId: arguments?["conversationId"] as! String) { conversation in
-                    self.conversationsHandler.messageDelegate?.onSynchronizationChanged(status: ["status" : conversation?.synchronizationStatus.rawValue])
-                    
-                    //MARK: setLastReadMessageIndex
+                self.conversationsHandler.getConversationFromId(conversationId: conversationId) { conversation in
+                    if let rawStatus = conversation?.synchronizationStatus.rawValue {
+                        self.conversationsHandler.messageDelegate?.onSynchronizationChanged(status: ["status": rawStatus])
+                    }
                     conversation?.setLastReadMessageIndex(conversation?.lastMessageIndex ?? 0, completion: { result, index in
                         if TwilioConversationSdkPlugin.enableLogging {
                             print("setLastReadMessageIndex\(result.description)")
@@ -361,14 +372,15 @@ public class TwilioConversationSdkPlugin: NSObject, FlutterPlugin,FlutterStreamH
                 }
                 self.conversationsHandler.isSubscribe = true
             }
-            
+            result(nil)
             break
+
         case Methods.unSubscribeToMessageUpdate:
-            self.conversationsHandler.getConversationFromId(conversationId: arguments?["conversationId"] as! String) { conversation in
-            }
             self.conversationsHandler.conversationId = nil
-            conversationsHandler.isSubscribe = nil
-            conversationsHandler.messageDelegate = nil
+            self.conversationsHandler.messageSubscriptionId = ""
+            self.conversationsHandler.isSubscribe = nil
+            // Keep messageDelegate attached so messages from other user conversations still arrive
+            result(nil)
             break
         case Methods.deleteConversation:
             self.conversationsHandler.deleteConversation(conversationId: arguments?["conversationId"] as! String) { resultString in
@@ -388,26 +400,24 @@ public class TwilioConversationSdkPlugin: NSObject, FlutterPlugin,FlutterStreamH
     
 }
 
-extension TwilioConversationSdkPlugin : MessageDelegate {
-    func onSynchronizationChanged(status: [String : Any]) {
-        self.eventSink?(status)
+extension TwilioConversationSdkPlugin: MessageDelegate {
+    func onSynchronizationChanged(status: [String: Any]) {
+        self.synchronizationStatusStreamHandler.send(status)
     }
-    
-    func onMessageUpdate(message: [String : Any], messageSubscriptionId: String) {
-        if let conversationId = message["conversationId"] as? String,let message = message["message"] as? [String:Any] {
-            if (messageSubscriptionId == conversationId) {
-                self.eventSink?(message)
-            }
+
+    func onMessageUpdate(message: [String: Any], messageSubscriptionId: String) {
+        if let payload = message["message"] as? [String: Any] {
+            self.messageStreamHandler.send(payload)
         }
     }
 }
 
-extension TwilioConversationSdkPlugin : ClientDelegate {
-    func onClientSynchronizationChanged(status: [String : Any]) {
+extension TwilioConversationSdkPlugin: ClientDelegate {
+    func onClientSynchronizationChanged(status: [String: Any]) {
         if TwilioConversationSdkPlugin.enableLogging {
-            print("--------Status-------------> " + "\(status)")
+            print("--------Status-------------> \(status)")
         }
-        self.eventSink?(status)
+        self.clientSynchronizationStreamHandler.send(status)
     }
 }
 
