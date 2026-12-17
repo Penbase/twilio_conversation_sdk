@@ -346,11 +346,9 @@ public class TwilioConversationSdkPlugin: NSObject, FlutterPlugin,FlutterStreamH
         case Methods.subscribeToMessageUpdate:
             if let conversationId = arguments?["conversationId"] as? String {
                 conversationsHandler.messageDelegate = self
-                conversationsHandler.messageSubscriptionId = conversationId
+                conversationsHandler.subscribedConversationIds.insert(conversationId)
                 //MARK: TODO
                 self.conversationsHandler.getConversationFromId(conversationId: arguments?["conversationId"] as! String) { conversation in
-                    self.conversationsHandler.messageDelegate?.onSynchronizationChanged(status: ["status" : conversation?.synchronizationStatus.rawValue])
-                    
                     //MARK: setLastReadMessageIndex
                     conversation?.setLastReadMessageIndex(conversation?.lastMessageIndex ?? 0, completion: { result, index in
                         if TwilioConversationSdkPlugin.enableLogging {
@@ -364,11 +362,17 @@ public class TwilioConversationSdkPlugin: NSObject, FlutterPlugin,FlutterStreamH
             
             break
         case Methods.unSubscribeToMessageUpdate:
-            self.conversationsHandler.getConversationFromId(conversationId: arguments?["conversationId"] as! String) { conversation in
+            if let conversationId = arguments?["conversationId"] as? String {
+                conversationsHandler.subscribedConversationIds.remove(conversationId)
+                if conversationsHandler.conversationId == conversationId {
+                    conversationsHandler.conversationId = nil
+                }
             }
-            self.conversationsHandler.conversationId = nil
-            conversationsHandler.isSubscribe = nil
-            conversationsHandler.messageDelegate = nil
+            // Keep listening as long as at least one conversation is still subscribed
+            if conversationsHandler.subscribedConversationIds.isEmpty {
+                conversationsHandler.isSubscribe = nil
+                conversationsHandler.messageDelegate = nil
+            }
             break
         case Methods.deleteConversation:
             self.conversationsHandler.deleteConversation(conversationId: arguments?["conversationId"] as! String) { resultString in
@@ -393,12 +397,14 @@ extension TwilioConversationSdkPlugin : MessageDelegate {
         self.eventSink?(status)
     }
     
-    func onMessageUpdate(message: [String : Any], messageSubscriptionId: String) {
-        if let conversationId = message["conversationId"] as? String,let message = message["message"] as? [String:Any] {
-            if (messageSubscriptionId == conversationId) {
-                self.eventSink?(message)
-            }
+    func onMessageUpdate(message: [String : Any]) {
+        guard let conversationId = message["conversationId"] as? String,
+              conversationsHandler.subscribedConversationIds.contains(conversationId),
+              var payload = message["message"] as? [String: Any] else {
+            return
         }
+        payload["conversationId"] = conversationId
+        self.eventSink?(payload)
     }
 }
 
