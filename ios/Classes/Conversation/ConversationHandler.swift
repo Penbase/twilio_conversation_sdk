@@ -17,77 +17,85 @@ class ConversationsHandler: NSObject, TwilioConversationsClientDelegate {
     public var messageSubscriptionId: String = ""
     var tokenEventSink: FlutterEventSink?
     
-      func conversationsClient(_ client: TwilioConversationsClient, conversation: TCHConversation, messageDeleted message: TCHMessage) {
-            if TwilioConversationSdkPlugin.enableLogging {
-                print("messageDeleted - \(message)");
-            }
-            var dictionary: [String: Any] = [:]
-            dictionary["sid"] = message.sid
-            dictionary["author"] = message.author
-            dictionary["body"] = message.body
-            dictionary["isDelete"] = true
-            var updatedMessage: [String: Any] = [:]
-            updatedMessage["conversationId"] = conversation.sid ?? ""
-            updatedMessage["message"] = dictionary
-
-            self.messageDelegate?.onMessageUpdate(message: updatedMessage, messageSubscriptionId: self.messageSubscriptionId)
+      private func isIncomingMessageFromOtherUser(
+        client: TwilioConversationsClient,
+        conversation: TCHConversation,
+        message: TCHMessage
+    ) -> Bool {
+        guard client.synchronizationStatus == .completed else {
+            return false
         }
-    
-    //    MARK: raw
+
+        // 1. Must belong to one of the connected user's joined conversations
+        guard let conversationSid = conversation.sid,
+              !conversationSid.isEmpty,
+              conversation.status == .joined,
+              (client.myConversations()?.contains(where: { $0.sid == conversationSid }) ?? false) else {
+            return false
+        }
+
+        // 2. Must have a connected user identity and a different, non-empty author
+        guard let currentUserIdentity = client.user?.identity,
+              !currentUserIdentity.isEmpty else {
+            return false
+        }
+
+        let messageAuthor: String? = message.author
+        guard let author = messageAuthor,
+              !author.isEmpty,
+              author != currentUserIdentity else {
+            return false
+        }
+
+        // Optional: uncomment if you also want to ignore messages without an associated participant
+        // guard message.participant != nil else { return false }
+
+        return true
+    }
+
+    func conversationsClient(_ client: TwilioConversationsClient, conversation: TCHConversation, messageDeleted message: TCHMessage) {
+        if TwilioConversationSdkPlugin.enableLogging {
+            print("messageDeleted - \(message)")
+        }
+        // Removed self.messageDelegate?.onMessageUpdate(...) so deletions do not trigger onMessageReceived.
+        // If your app needs deletion events, expose them on a separate EventChannel.
+    }
+
+    // MARK: raw
     func conversationsClient(_ client: TwilioConversationsClient, conversation: TCHConversation,
                              messageAdded message: TCHMessage) {
-        
-        var attachedMedia: [[String: Any]] = []
-        guard client.synchronizationStatus == .completed else {
+        guard isIncomingMessageFromOtherUser(client: client, conversation: conversation, message: message) else {
             return
         }
-        
-        self.getMessageInDictionary(message) { [self] messageDictionary in
-            if let messageDict = messageDictionary {
-                var updatedMessage: [String: Any] = [:]
-                updatedMessage["conversationId"] = conversation.sid ?? ""
-                updatedMessage["message"] = messageDict
-                //MARK: Update Index
-                let computedIndex: NSNumber = {
-                    if let lastMessageIndex = conversation.lastMessageIndex {
-                        // Extract the value of lastMessageIndex and add 1
-                        return NSNumber(value: lastMessageIndex.intValue + 1)
-                    } else {
-                        return 1
-                    }
-                }()
-                
-                for media in message.getMedia(by: Set([MediaCategory.media])) {
-                    var mediaMap: [String: Any] = [:]
-                    
-                    mediaMap["sid"] = media.sid
-                    mediaMap["contentType"] = media.contentType
-                    mediaMap["filename"] = media.filename
-                    
-                    media.getTemporaryContentUrl { result, tempUrl in
-                        mediaMap["mediaUrl"] = tempUrl
-                        if TwilioConversationSdkPlugin.enableLogging {
-                            print("TempURL >>> \(tempUrl)")
-                        }
-                    }
-                    attachedMedia.append(mediaMap)
-                    updatedMessage["attachMedia"] = attachedMedia
-                }
-                
-                if (isSubscribe ?? false && conversationId == conversation.sid ){
-                    conversation.setLastReadMessageIndex(computedIndex) { result, index in
-                        if TwilioConversationSdkPlugin.enableLogging {
-                            print("setLastReadMessageIndex \(result.description)")
-                        }
-                    }
-                }
-                
-                
-                self.messageDelegate?.onMessageUpdate(message: updatedMessage, messageSubscriptionId: self.messageSubscriptionId)
-                
-                //                print("lastReadIndex \(conversation.lastMessageIndex)")
-                
+
+        self.getMessageInDictionary(message) { [weak self] messageDictionary in
+            guard let self = self, let messageDict = messageDictionary else {
+                return
             }
+
+            let conversationSid = conversation.sid ?? ""
+            var updatedMessage: [String: Any] = [:]
+            updatedMessage["conversationId"] = conversationSid
+            updatedMessage["message"] = messageDict
+
+            // MARK: Update Index (fixed operator precedence and subscription ID check)
+            let computedIndex: NSNumber = {
+                if let lastMessageIndex = conversation.lastMessageIndex {
+                    return NSNumber(value: lastMessageIndex.intValue + 1)
+                } else {
+                    return 1
+                }
+            }()
+
+            if (self.isSubscribe ?? false) && (self.conversationId == conversationSid || self.messageSubscriptionId == conversationSid) {
+                conversation.setLastReadMessageIndex(computedIndex) { result, index in
+                    if TwilioConversationSdkPlugin.enableLogging {
+                        print("setLastReadMessageIndex \(result.description)")
+                    }
+                }
+            }
+
+            self.messageDelegate?.onMessageUpdate(message: updatedMessage, messageSubscriptionId: self.messageSubscriptionId)
         }
     }
     

@@ -1,5 +1,8 @@
 package com.at.twilio_conversation_sdk;
 
+import android.os.Handler;
+import android.os.Looper;
+
 import androidx.annotation.NonNull;
 
 
@@ -25,7 +28,7 @@ import io.flutter.plugin.common.EventChannel.StreamHandler;
 /**
  * TwilioChatConversationSdkPlugin
  */
-public class TwilioConversationSdkPlugin implements FlutterPlugin, MethodCallHandler, StreamHandler, MessageInterface, AccessTokenInterface, ClientInterface {
+public class TwilioConversationSdkPlugin implements FlutterPlugin, MethodCallHandler, MessageInterface, AccessTokenInterface, ClientInterface {
     /// The MethodChannel that will the communication between Flutter and native Android
     /// This local reference serves to register the plugin with the Flutter Engine and unregister it
     /// when the Flutter Engine is detached from the Activity
@@ -34,25 +37,59 @@ public class TwilioConversationSdkPlugin implements FlutterPlugin, MethodCallHan
     private EventChannel eventSyncChannel;
     private EventChannel tokenEventChannel;
     private EventChannel clientEventChannel;
-    private EventChannel.EventSink eventSink;
-    private EventChannel.EventSink eventSyncSink;
-    private EventChannel.EventSink tokenEventSink;
-    private EventChannel.EventSink clientEventSink;
+    private final ChannelStreamHandler messageStreamHandler = new ChannelStreamHandler();
+    private final ChannelStreamHandler syncStreamHandler = new ChannelStreamHandler();
+    private final ChannelStreamHandler tokenStreamHandler = new ChannelStreamHandler();
+    private final ChannelStreamHandler clientStreamHandler = new ChannelStreamHandler();
 
     public static boolean enableLogging = false;
+
+    private static final class ChannelStreamHandler implements StreamHandler {
+        private EventSink sink;
+        private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+        @Override
+        public void onListen(Object arguments, EventSink events) {
+            if (TwilioConversationSdkPlugin.enableLogging) {
+                System.out.println("onListen " + arguments);
+            }
+            this.sink = events;
+        }
+
+        @Override
+        public void onCancel(Object arguments) {
+            this.sink = null;
+        }
+
+        void emit(Object payload) {
+            EventSink currentSink = this.sink;
+            if (currentSink == null) {
+                return;
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                currentSink.success(payload);
+            } else {
+                mainHandler.post(() -> {
+                    if (this.sink != null) {
+                        this.sink.success(payload);
+                    }
+                });
+            }
+        }
+    }
 
     @Override
     public void onAttachedToEngine(@NonNull FlutterPluginBinding flutterPluginBinding) {
         channel = new MethodChannel(flutterPluginBinding.getBinaryMessenger(), "twilio_conversation_sdk");
         channel.setMethodCallHandler(this);
         eventChannel = new EventChannel(flutterPluginBinding.getBinaryMessenger(), "twilio_conversation_sdk/onMessageUpdated");
-        eventChannel.setStreamHandler(this);
+        eventChannel.setStreamHandler(messageStreamHandler);
         eventSyncChannel = new EventChannel(flutterPluginBinding.getBinaryMessenger(), "twilio_conversation_sdk/onSynchronizationChanged");
-        eventSyncChannel.setStreamHandler(this);
+        eventSyncChannel.setStreamHandler(syncStreamHandler);
         tokenEventChannel = new EventChannel(flutterPluginBinding.getBinaryMessenger(), "twilio_conversation_sdk/onTokenStatusChange");
-        tokenEventChannel.setStreamHandler(this);
+        tokenEventChannel.setStreamHandler(tokenStreamHandler);
         clientEventChannel = new EventChannel(flutterPluginBinding.getBinaryMessenger(), "twilio_conversation_sdk/onClientSynchronizationChanged");
-        clientEventChannel.setStreamHandler(this);
+        clientEventChannel.setStreamHandler(clientStreamHandler);
 
         ConversationHandler.flutterPluginBinding = flutterPluginBinding;
     }
@@ -65,12 +102,18 @@ public class TwilioConversationSdkPlugin implements FlutterPlugin, MethodCallHan
         switch (call.method) {
             // To generate twilio access token #
             case Methods.generateToken: //Generate token and authenticate user
-                String accessToken = ConversationHandler.generateAccessToken(call.argument("accountSid"), call.argument("apiKey"), call.argument("apiSecret"), call.argument("identity"), call.argument("serviceSid"), call.argument("pushSid"));
+                String accessToken = ConversationHandler.generateAccessToken(
+                        call.argument("accountSid"),
+                        call.argument("apiKey"),
+                        call.argument("apiSecret"),
+                        call.argument("identity"),
+                        call.argument("serviceSid"),
+                        call.argument("pushSid")
+                );
                 if (enableLogging) {
                     System.out.println("accessToken generated->" + accessToken);
                 }
                 result.success(accessToken);
-//        ConversationHandler.initializeConversationClient(accessToken,result);
                 break;
 
             case Methods.initializeConversationClient: //Generate token and authenticate user
@@ -97,15 +140,11 @@ public class TwilioConversationSdkPlugin implements FlutterPlugin, MethodCallHan
                 break;
             // Get list of conversations for logged in user last message#
             case Methods.getLastMessages:
-                ///List<Map<String, Object>> getLastMessagesList =
                 ConversationHandler.getLastMessages(call.argument("conversationId"), result);
-                //result.success(getLastMessagesList);
                 break;
             // Get list of conversations for logged in user last message#
             case Methods.getUnReadMsgCount:
-                ///List<Map<String, Object>> getLastMessagesList =
                 ConversationHandler.getUnReadMsgCount(call.argument("conversationId"), result);
-                //result.success(getLastMessagesList);
                 break;
             // Get messages from the specific conversation #
             case Methods.getMessages:
@@ -179,51 +218,29 @@ public class TwilioConversationSdkPlugin implements FlutterPlugin, MethodCallHan
         eventSyncChannel.setStreamHandler(null);
         tokenEventChannel.setStreamHandler(null);
         clientEventChannel.setStreamHandler(null);
-    }
+        messageStreamHandler.onCancel(null);
+        syncStreamHandler.onCancel(null);
+        tokenStreamHandler.onCancel(null);
+        clientStreamHandler.onCancel(null);
 
-    @Override
-    public void onListen(Object arguments, EventSink events) {
-        if (TwilioConversationSdkPlugin.enableLogging) {
-            System.out.println("onListen " + arguments);
-        }
-        this.eventSink = events;
-        this.tokenEventSink = events;
-        this.eventSyncSink = events;
-        this.clientEventSink = events;
-        ConversationHandler conversationHandler = new ConversationHandler();
-        conversationHandler.setListener(this);
-        conversationHandler.setTokenListener(this);
-    }
-
-    @Override
-    public void onCancel(Object arguments) {
-        eventSink = null;
-        tokenEventSink = null;
-        eventSyncSink = null;
-        clientEventSink = null;
+        ConversationHandler.shutdownClient();
     }
 
     @Override
     public void onMessageUpdate(Map message) {
         /// Pass the message result back to the Flutter side
-        if (this.eventSink != null) {
-            this.eventSink.success(message);
-        }
+        messageStreamHandler.emit(message);
     }
 
     @Override
     public void onSynchronizationChanged(Map status) {
-        if (this.eventSyncSink != null) {
-            this.eventSyncSink.success(status);
-        }
+        syncStreamHandler.emit(status);
     }
 
     @Override
     public void onTokenStatusChange(Map message) {
         /// Pass the message result back to the Flutter side
-        if (this.tokenEventSink != null) {
-            this.tokenEventSink.success(message);
-        }
+        tokenStreamHandler.emit(message);
     }
 
     @Override
@@ -231,11 +248,6 @@ public class TwilioConversationSdkPlugin implements FlutterPlugin, MethodCallHan
         if (TwilioConversationSdkPlugin.enableLogging) {
             System.out.println("onClientSynchronizationChanged SDK Plugin");
         }
-        if (this.clientEventSink != null) {
-            if (TwilioConversationSdkPlugin.enableLogging) {
-                System.out.println("onClientSynchronizationChanged SDK Plugin Not null");
-            }
-            this.clientEventSink.success(status);
-        }
+        clientStreamHandler.emit(status);
     }
 }
