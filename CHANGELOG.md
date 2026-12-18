@@ -1,3 +1,6 @@
+## 0.4.3-p4
+Better implementation for onMessageReceived, to fire it only when a message is received in one of user's conversations
+
 ## 0.4.3-p3
 New parameter at init to enable/disable console prints
 
