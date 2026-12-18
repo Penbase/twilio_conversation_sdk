@@ -33,12 +33,15 @@ import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -51,6 +54,14 @@ public class ConversationHandler {
     public static FlutterPlugin.FlutterPluginBinding flutterPluginBinding;
     private static MessageInterface messageInterface;
     private static AccessTokenInterface accessTokenInterface;
+    private static ClientInterface clientInterface;
+
+    private static volatile ConversationsClient.SynchronizationStatus clientSyncStatus = null;
+
+    private static final Map<String, ConversationListener> activeConversationListeners =
+            Collections.synchronizedMap(new HashMap<>());
+    private static final Set<String> emittedMessageSids =
+            Collections.synchronizedSet(new HashSet<>());
 
     /// Generate token and authenticate user #
     public static String generateAccessToken(String accountSid, String apiKey, String apiSecret, String identity, String serviceSid, String pushSid) {
@@ -61,7 +72,6 @@ public class ConversationHandler {
         AccessToken.Builder builder = new AccessToken.Builder(accountSid, apiKey, apiSecret.getBytes());
         // Set the identity of the token
         builder.identity(identity);
-//        builder.ttl(0);
         builder.ttl(3600);
         // Create a Chat grant and add it to the token
         ChatGrant chatGrant = new ChatGrant();
@@ -167,8 +177,6 @@ public class ConversationHandler {
                 if (TwilioConversationSdkPlugin.enableLogging) {
                     System.out.println("admin-" + conversation.getCreatedBy() + "---" + conversationClient.getMyIdentity());
                 }
-
-//                if (conversationClient.getMyIdentity().equals(conversation.getCreatedBy())){
                 conversation.removeParticipantByIdentity(participantName, new StatusListener() {
                     @Override
                     public void onSuccess() {
@@ -181,7 +189,6 @@ public class ConversationHandler {
                         result.success(errorInfo.getMessage());
                     }
                 });
-//                }
             }
 
             @Override
@@ -257,7 +264,7 @@ public class ConversationHandler {
         });
     }
 
-    /// Send message #
+    /// Send message with media #
     public static void sendMessageWithMedia(String enteredMessage, String conversationId, HashMap attribute, String mediaFilePath, String mimeType, String fileName, MethodChannel.Result result) {
         if (TwilioConversationSdkPlugin.enableLogging) {
             System.out.println("sendMessageWithMedia-> call from conversation handler");
@@ -275,15 +282,13 @@ public class ConversationHandler {
                         System.out.println("MediaName" + fileName);
                     }
                     // Prepare the message with media
-                    JSONObject jsonObject;
-                    jsonObject = new JSONObject(attribute);
-
+                    JSONObject jsonObject = new JSONObject(attribute);
+                    
                     Attributes attributes = new Attributes(jsonObject);
                     InputStream fileInputStream = null;
                     if (mediaFilePath != null) {
                         fileInputStream = openInputStream(new File(mediaFilePath));
                     }
-                    //try (InputStream inputStream = new FileInputStream(file)) {
                     assert fileInputStream != null;
                     conversation.prepareMessage().setAttributes(attributes).setBody(enteredMessage).addMedia(fileInputStream, mimeType, fileName, new MediaUploadListener() {
                         @Override
@@ -335,7 +340,6 @@ public class ConversationHandler {
                         public void onError(ErrorInfo errorInfo) {
                             // Handle message send error
                             System.err.println("Error sending message: " + errorInfo.getMessage());
-                            //result.success("SendMessageError", errorInfo.getMessage(), null);
                             HashMap<String, Object> progressData = new HashMap<>();
                             progressData.put("messageStatus", Strings.failed);
                             triggerEvent(progressData);
@@ -347,7 +351,6 @@ public class ConversationHandler {
                     HashMap<String, Object> progressData = new HashMap<>();
                     progressData.put("messageStatus", Strings.failed);
                     triggerEvent(progressData);
-                    //result.error("PrepareMessageError", e.getMessage(), null);
                 }
             }
 
@@ -355,7 +358,6 @@ public class ConversationHandler {
             public void onError(ErrorInfo errorInfo) {
                 // Handle error in fetching conversation
                 System.err.println("Error fetching conversation: " + errorInfo.getMessage());
-                //result.error("ConversationFetchError", errorInfo.getMessage(), null);
                 HashMap<String, Object> progressData = new HashMap<>();
                 progressData.put("messageStatus", Strings.failed);
                 triggerEvent(progressData);
@@ -363,26 +365,87 @@ public class ConversationHandler {
         });
     }
 
+    private static boolean isIncomingMessageFromOtherUser(Conversation conversation, Message message) {
+        if (conversationClient == null || conversation == null || message == null) {
+            return false;
+        }
+        if (clientSyncStatus != ConversationsClient.SynchronizationStatus.COMPLETED) {
+            return false;
+        }
+
+        String conversationSid = conversation.getSid();
+        if (conversationSid == null || conversationSid.isEmpty()) {
+            return false;
+        }
+        if (conversation.getStatus() != Conversation.ConversationStatus.JOINED) {
+            return false;
+        }
+
+        List<Conversation> myConversations = conversationClient.getMyConversations();
+        boolean isMember = false;
+        if (myConversations != null) {
+            for (Conversation c : myConversations) {
+                if (conversationSid.equals(c.getSid())) {
+                    isMember = true;
+                    break;
+                }
+            }
+        }
+        if (!isMember) {
+            return false;
+        }
+
+        String myIdentity = conversationClient.getMyIdentity();
+        String author = message.getAuthor();
+        if (myIdentity == null || myIdentity.isEmpty() || author == null || author.isEmpty()) {
+            return false;
+        }
+        if (myIdentity.equals(author)) {
+            return false;
+        }
+
+        String messageSid = message.getSid();
+        if (messageSid != null && !messageSid.isEmpty()) {
+            if (!emittedMessageSids.add(messageSid)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// Subscribe To Message Update #
     public static void subscribeToMessageUpdate(String conversationId) {
+        if (conversationClient == null || conversationId == null) {
+            return;
+        }
         conversationClient.getConversation(conversationId, new CallbackListener<Conversation>() {
             @Override
             public void onSuccess(Conversation result) {
                 // Join the conversation with the given participant identity
-                result.addListener(new ConversationListener() {
+                String key = result.getSid() != null ? result.getSid() : conversationId;
+                ConversationListener existing = activeConversationListeners.get(key);
+                if (existing != null) {
+                    result.removeListener(existing);
+                }
+
+                ConversationListener listener = new ConversationListener() {
                     @Override
                     public void onMessageAdded(Message message) {
                         //new code for attach media check
+                        if (!isIncomingMessageFromOtherUser(result, message)) {
+                            return;
+                        }
                         try {
                             Map<String, Object> messageMap = new HashMap<>();
                             messageMap.put("sid", message.getSid());
                             messageMap.put("author", message.getAuthor());
                             messageMap.put("body", message.getBody());
-                            messageMap.put("attributes", message.getAttributes().toString());
+                            messageMap.put("attributes", message.getAttributes() != null ? message.getAttributes().toString() : "{}");
                             messageMap.put("dateCreated", message.getDateCreated());
+                            messageMap.put("conversationSid", key);
 
-                            List<Map<String, Object>> mediaList = new ArrayList<>();
-                            int[] pendingMediaCount = {0}; // Counter to track pending URL fetches
+                            List<Map<String, Object>> mediaList = Collections.synchronizedList(new ArrayList<>());
+                            AtomicInteger pendingMediaCount = new AtomicInteger(0);
 
                             for (Media media : message.getAttachedMedia()) {
                                 Map<String, Object> mediaMap = new HashMap<>();
@@ -391,9 +454,7 @@ public class ConversationHandler {
                                 mediaMap.put("filename", media.getFilename());
 
                                 // Increment pending media count
-                                synchronized (pendingMediaCount) {
-                                    pendingMediaCount[0]++;
-                                }
+                                pendingMediaCount.incrementAndGet();
 
                                 media.getTemporaryContentUrl(new CallbackListener<String>() {
                                     @Override
@@ -402,12 +463,9 @@ public class ConversationHandler {
                                         mediaList.add(mediaMap);
 
                                         // Decrement pending media count and check completion
-                                        synchronized (pendingMediaCount) {
-                                            pendingMediaCount[0]--;
-                                            if (pendingMediaCount[0] == 0) {
-                                                messageMap.put("attachMedia", mediaList);
-                                                triggerEvent(messageMap); // Trigger event when all URLs are fetched
-                                            }
+                                        if (pendingMediaCount.decrementAndGet() == 0) {
+                                            messageMap.put("attachMedia", new ArrayList<>(mediaList));
+                                            triggerEvent(messageMap);
                                         }
                                     }
 
@@ -416,40 +474,35 @@ public class ConversationHandler {
                                         System.err.println("Error retrieving media URL: " + errorInfo.getMessage());
 
                                         // Decrement pending media count and check completion
-                                        synchronized (pendingMediaCount) {
-                                            pendingMediaCount[0]--;
-                                            if (pendingMediaCount[0] == 0) {
-                                                messageMap.put("attachMedia", mediaList);
-                                                triggerEvent(messageMap); // Trigger event even if there are errors
-                                            }
+                                        if (pendingMediaCount.decrementAndGet() == 0) {
+                                            messageMap.put("attachMedia", new ArrayList<>(mediaList));
+                                            triggerEvent(messageMap);
                                         }
                                     }
                                 });
                             }
 
                             // If no media to fetch, trigger the event immediately
-                            synchronized (pendingMediaCount) {
-                                if (pendingMediaCount[0] == 0) {
-                                    messageMap.put("attachMedia", mediaList);
-                                    triggerEvent(messageMap);
-                                }
+                            if (pendingMediaCount.get() == 0) {
+                                messageMap.put("attachMedia", new ArrayList<>(mediaList));
+                                triggerEvent(messageMap);
                             }
 
                             // Update the last read message index
-                            result.setLastReadMessageIndex(result.getLastMessageIndex() + 1, new CallbackListener<Long>() {
+
+                            Long lastIndex = result.getLastMessageIndex();
+                            long nextIndex = (lastIndex != null ? lastIndex : 0L) + 1L;
+                            result.setLastReadMessageIndex(nextIndex, new CallbackListener<Long>() {
                                 @Override
-                                public void onSuccess(Long result) {
+                                public void onSuccess(Long updatedIndex) {
                                     if (TwilioConversationSdkPlugin.enableLogging) {
-                                        System.out.println("LastReadMessageIndex- " + result);
+                                        System.out.println("LastReadMessageIndex- " + updatedIndex);
                                     }
                                 }
                             });
 
                         } catch (Exception e) {
                             System.err.println("Exception: " + e.getMessage());
-                            HashMap<String, Object> progressData = new HashMap<>();
-                            progressData.put("messageStatus", Strings.failed);
-                            triggerEvent(progressData);
                         }
                     }
 
@@ -464,12 +517,7 @@ public class ConversationHandler {
                         if (TwilioConversationSdkPlugin.enableLogging) {
                             System.out.println("onMessageDeleted->" + message.getBody());
                         }
-                        Map<String, Object> messageMap = new HashMap<>();
-                        messageMap.put("sid", message.getSid());
-                        messageMap.put("author", message.getAuthor());
-                        messageMap.put("body", message.getBody());
-                        messageMap.put("isDelete", true);
-                        triggerEvent(messageMap);
+                        // Intentionally not calling triggerEvent(...) so deletions do not fire onMessageReceived.
                     }
 
                     @Override
@@ -503,7 +551,9 @@ public class ConversationHandler {
                     @Override
                     public void onSynchronizationChanged(Conversation conversation) {
                         if (TwilioConversationSdkPlugin.enableLogging) {
-                            System.out.println("conversation onSynchronizationChanged->" + conversation.getSynchronizationStatus().toString() + ": " + conversation.getSynchronizationStatus().getValue());
+                            System.out.println("conversation onSynchronizationChanged->"
+                                    + conversation.getSynchronizationStatus() + ": "
+                                    + conversation.getSynchronizationStatus().getValue());
                         }
                         if (messageInterface != null) {
                             Map<String, Object> syncMap = new HashMap<>();
@@ -511,12 +561,14 @@ public class ConversationHandler {
                             messageInterface.onSynchronizationChanged(syncMap);
                         }
                     }
-                });
+                };
+
+                activeConversationListeners.put(key, listener);
+                result.addListener(listener);
             }
 
             @Override
             public void onError(ErrorInfo errorInfo) {
-                //System.out.println("client12-" + errorInfo.getStatus()+"-"+errorInfo.getCode()+"-"+errorInfo.getMessage()+"-"+errorInfo.getDescription()+"-"+errorInfo.getReason());
                 CallbackListener.super.onError(errorInfo);
             }
         });
@@ -524,16 +576,22 @@ public class ConversationHandler {
 
     /// Unsubscribe To Message Update #
     public static void unSubscribeToMessageUpdate(String conversationId) {
+        if (conversationClient == null || conversationId == null) {
+            return;
+        }
         conversationClient.getConversation(conversationId, new CallbackListener<Conversation>() {
             @Override
-            public void onSuccess(Conversation result) {
+            public void onSuccess(Conversation conversation) {
                 /// Retrieve the conversation object using the conversation SID
-                result.removeAllListeners();
+                String key = conversation.getSid() != null ? conversation.getSid() : conversationId;
+                ConversationListener removed = activeConversationListeners.remove(key);
+                if (removed != null) {
+                    conversation.removeListener(removed);
+                }
             }
 
             @Override
             public void onError(ErrorInfo errorInfo) {
-                //System.out.println("client12-" + errorInfo.getStatus()+"-"+errorInfo.getCode()+"-"+errorInfo.getMessage()+"-"+errorInfo.getDescription()+"-"+errorInfo.getReason());
                 CallbackListener.super.onError(errorInfo);
             }
         });
@@ -542,7 +600,6 @@ public class ConversationHandler {
     /// Get list of conversations for logged in user #
     public static List<Map<String, Object>> getConversationsList() {
         List<Conversation> conversationList = conversationClient.getMyConversations();
-        //System.out.println(conversationList.size()+"");
         List<Map<String, Object>> list = new ArrayList<>();
         for (int i = 0; i < conversationList.size(); i++) {
             Map<String, Object> conversationMap = new HashMap<>();
@@ -591,64 +648,64 @@ public class ConversationHandler {
                 Map<String, Object> conversationMap = new HashMap<>();
 
                 try {
-                conversation.getLastMessages(1, new CallbackListener<List<Message>>() {
-                    @Override
-                    public void onSuccess(List<Message> messages) {
-                        if (!messages.isEmpty()) {
-                            Message lastMessage = messages.get(0);
-                            conversationMap.put("sid", conversationId);
-                            conversationMap.put("lastMessage", lastMessage.getBody());
-                            conversationMap.put("attributes", lastMessage.getAttributes().toString());
-                            conversationMap.put("mediaCount", lastMessage.getAttachedMedia().size());
-                            conversationMap.put("participantsCount", conversation.getParticipantsList().size());
-                            conversationMap.put("isGroup", conversation.getParticipantsList().size() > 2);
-                            conversationMap.put("lastReadIndex", conversation.getLastReadMessageIndex());
-                            conversationMap.put("lastMessageIndex", conversation.getLastMessageIndex());
-                            Participant participant = lastMessage.getParticipant();
-                            if (participant != null) {  // Added null check here
-                                pendingCallbacks.incrementAndGet();
-                                participant.getAndSubscribeUser(new CallbackListener<User>() {
-                                    @Override
-                                    public void onSuccess(User user) {
-                                        conversationMap.put("friendlyIdentity", user.getIdentity());
-                                        conversationMap.put("friendlyName", user.getFriendlyName());
-                                        if (pendingCallbacks.decrementAndGet() == 0) {
-                                            result.success(list);
+                    conversation.getLastMessages(1, new CallbackListener<List<Message>>() {
+                        @Override
+                        public void onSuccess(List<Message> messages) {
+                            if (!messages.isEmpty()) {
+                                Message lastMessage = messages.get(0);
+                                conversationMap.put("sid", conversationId);
+                                conversationMap.put("lastMessage", lastMessage.getBody());
+                                conversationMap.put("attributes", lastMessage.getAttributes().toString());
+                                conversationMap.put("mediaCount", lastMessage.getAttachedMedia().size());
+                                conversationMap.put("participantsCount", conversation.getParticipantsList().size());
+                                conversationMap.put("isGroup", conversation.getParticipantsList().size() > 2);
+                                conversationMap.put("lastReadIndex", conversation.getLastReadMessageIndex());
+                                conversationMap.put("lastMessageIndex", conversation.getLastMessageIndex());
+                                Participant participant = lastMessage.getParticipant();
+                                if (participant != null) {  // Added null check here
+                                    pendingCallbacks.incrementAndGet();
+                                    participant.getAndSubscribeUser(new CallbackListener<User>() {
+                                        @Override
+                                        public void onSuccess(User user) {
+                                            conversationMap.put("friendlyIdentity", user.getIdentity());
+                                            conversationMap.put("friendlyName", user.getFriendlyName());
+                                            if (pendingCallbacks.decrementAndGet() == 0) {
+                                                result.success(list);
+                                            }
                                         }
-                                    }
-                                });
-                            }
-
-                            if (conversation.getLastMessageDate() != null) {
-                                SimpleDateFormat inputFormat = new SimpleDateFormat("EEE MMM dd HH:mm:ss z yyyy", Locale.ENGLISH);
-                                SimpleDateFormat outputFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ENGLISH);
-                                outputFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
-                                try {
-                                    Date date = inputFormat.parse(conversation.getLastMessageDate().toString());
-                                    String outputDateStr = outputFormat.format(date);
-                                    conversationMap.put("lastMessageDate", outputDateStr);
-                                } catch (ParseException e) {
-                                    e.printStackTrace();
+                                    });
                                 }
-                            }
 
-                            list.add(conversationMap);
+                                if (conversation.getLastMessageDate() != null) {
+                                    SimpleDateFormat inputFormat = new SimpleDateFormat("EEE MMM dd HH:mm:ss z yyyy", Locale.ENGLISH);
+                                    SimpleDateFormat outputFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ENGLISH);
+                                    outputFormat.setTimeZone(TimeZone.getTimeZone("UTC"));
+                                    try {
+                                        Date date = inputFormat.parse(conversation.getLastMessageDate().toString());
+                                        String outputDateStr = outputFormat.format(date);
+                                        conversationMap.put("lastMessageDate", outputDateStr);
+                                    } catch (ParseException e) {
+                                        e.printStackTrace();
+                                    }
+                                }
+
+                                list.add(conversationMap);
+                            }
+                            if (pendingCallbacks.decrementAndGet() == 0) {
+                                result.success(list);
+                            }
                         }
-                        if (pendingCallbacks.decrementAndGet() == 0) {
+
+
+                        @Override
+                        public void onError(ErrorInfo errorInfo) {
+                            System.out.println("Error fetching last message: " + errorInfo.getMessage());
+                            Map<String, Object> messagesMap = new HashMap<>();
+                            messagesMap.put("status", "failed");
+                            list.add(messagesMap);
                             result.success(list);
                         }
-                    }
-
-
-                    @Override
-                    public void onError(ErrorInfo errorInfo) {
-                        System.out.println("Error fetching last message: " + errorInfo.getMessage());
-                        Map<String, Object> messagesMap = new HashMap<>();
-                        messagesMap.put("status", "failed");
-                        list.add(messagesMap);
-                        result.success(list);
-                    }
-                }); } catch (IllegalStateException e) {
+                    }); } catch (IllegalStateException e) {
                     System.out.println("getLastMessages: conversation not synced: " + e.getMessage());
                     result.success(list);
                 }
@@ -685,11 +742,11 @@ public class ConversationHandler {
             @Override
             public void onError(ErrorInfo errorInfo) {
                 System.out.println("Error fetching conversation: " + errorInfo.getMessage());
-                List<Map<String, Object>> list = new ArrayList<>();
+                List<Map<String, Object>> errorList = new ArrayList<>();
                 Map<String, Object> messagesMap = new HashMap<>();
                 messagesMap.put("status", Strings.failed);
-                list.add(messagesMap);
-                result.success(list);
+                errorList.add(messagesMap);
+                result.success(errorList);
             }
         });
         if (TwilioConversationSdkPlugin.enableLogging) {
@@ -699,113 +756,100 @@ public class ConversationHandler {
 
     /// Get messages from the specific conversation #
     public static void getAllMessages(String conversationId, Integer messageCount, MethodChannel.Result result) {
-        List<Map<String, Object>> list = new ArrayList<>();
+        List<Map<String, Object>> list = Collections.synchronizedList(new ArrayList<>());
         conversationClient.getConversation(conversationId, new CallbackListener<Conversation>() {
             @Override
             public void onSuccess(Conversation conversation) {
                 try {
-                conversation.getLastMessages((messageCount != null) ? messageCount : 1000, new CallbackListener<List<Message>>() {
-                    @Override
-                    public void onSuccess(List<Message> messagesList) {
-                        int[] pendingMediaCount = {0}; // Counter for pending media URL fetches
+                    conversation.getLastMessages((messageCount != null) ? messageCount : 1000, new CallbackListener<List<Message>>() {
+                        @Override
+                        public void onSuccess(List<Message> messagesList) {
+                            AtomicInteger pendingMediaCount = new AtomicInteger(0); // Counter for pending media URL fetches
 
-                        for (Message message : messagesList) {
-                            Map<String, Object> messagesMap = new HashMap<>();
-                            messagesMap.put("sid", message.getSid());
-                            messagesMap.put("author", message.getAuthor());
-                            messagesMap.put("body", message.getBody());
-                            messagesMap.put("attributes", message.getAttributes().toString());
-                            messagesMap.put("dateCreated", message.getDateCreated());
+                            for (Message message : messagesList) {
+                                Map<String, Object> messagesMap = new HashMap<>();
+                                messagesMap.put("sid", message.getSid());
+                                messagesMap.put("author", message.getAuthor());
+                                messagesMap.put("body", message.getBody());
+                                messagesMap.put("attributes", message.getAttributes() != null ? message.getAttributes().toString() : "{}");
+                                messagesMap.put("dateCreated", message.getDateCreated());
 
-                            List<Map<String, Object>> mediaList = new ArrayList<>();
+                                List<Map<String, Object>> mediaList = Collections.synchronizedList(new ArrayList<>());
 
-                            for (Media media : message.getAttachedMedia()) {
-                                Map<String, Object> mediaMap = new HashMap<>();
-                                mediaMap.put("sid", media.getSid());
-                                mediaMap.put("contentType", media.getContentType());
-                                mediaMap.put("filename", media.getFilename());
+                                for (Media media : message.getAttachedMedia()) {
+                                    Map<String, Object> mediaMap = new HashMap<>();
+                                    mediaMap.put("sid", media.getSid());
+                                    mediaMap.put("contentType", media.getContentType());
+                                    mediaMap.put("filename", media.getFilename());
 
-                                // Increment the pending media counter
-                                synchronized (pendingMediaCount) {
-                                    pendingMediaCount[0]++;
+                                    // Increment the pending media counter
+                                    pendingMediaCount.incrementAndGet();
+
+                                    media.getTemporaryContentUrl(new CallbackListener<String>() {
+                                        @Override
+                                        public void onSuccess(String mediaUrl) {
+                                            mediaMap.put("mediaUrl", mediaUrl);
+
+                                            // Decrement the pending media counter
+                                            mediaList.add(mediaMap);
+                                            if (pendingMediaCount.decrementAndGet() == 0) {
+                                                result.success(new ArrayList<>(list)); // All media URLs fetched
+                                            }
+                                        }
+
+                                        @Override
+                                        public void onError(ErrorInfo errorInfo) {
+                                            System.err.println("Error retrieving media URL: " + errorInfo.getMessage());
+
+                                            // Decrement the pending media counter
+                                            if (pendingMediaCount.decrementAndGet() == 0) {
+                                                result.success(new ArrayList<>(list));
+                                            }
+                                        }
+                                    });
                                 }
 
-                                media.getTemporaryContentUrl(new CallbackListener<String>() {
-                                    @Override
-                                    public void onSuccess(String mediaUrl) {
-                                        mediaMap.put("mediaUrl", mediaUrl);
+                                messagesMap.put("attachMedia", mediaList);
+                                list.add(messagesMap);
+                                if (!list.isEmpty()) {
+                                    conversation.setLastReadMessageIndex(conversation.getLastMessageIndex(), new CallbackListener<Long>() {
+                                        @Override
+                                        public void onSuccess(Long updatedIndex) {
 
-                                        // Decrement the pending media counter
-                                        synchronized (pendingMediaCount) {
-                                            pendingMediaCount[0]--;
-                                            if (pendingMediaCount[0] == 0) {
-                                                result.success(list); // All media URLs fetched
-                                            }
                                         }
-                                    }
-
-                                    @Override
-                                    public void onError(ErrorInfo errorInfo) {
-                                        System.err.println("Error retrieving media URL: " + errorInfo.getMessage());
-
-                                        // Decrement the pending media counter
-                                        synchronized (pendingMediaCount) {
-                                            pendingMediaCount[0]--;
-                                            if (pendingMediaCount[0] == 0) {
-                                                result.success(list); // All media URLs fetched
-                                            }
-                                        }
-                                    }
-                                });
-
-                                mediaList.add(mediaMap);
+                                    });
+                                }
                             }
 
-                            messagesMap.put("attachMedia", mediaList);
-                            list.add(messagesMap);
-                            if (!list.isEmpty()) {
-                                conversation.setLastReadMessageIndex(conversation.getLastMessageIndex(), new CallbackListener<Long>() {
-                                    @Override
-                                    public void onSuccess(Long result) {
-
-                                    }
-                                });
+                            // Check if there are no pending media URLs
+                            if (pendingMediaCount.get() == 0) {
+                                result.success(new ArrayList<>(list));
                             }
                         }
 
-                        // Check if there are no pending media URLs
-                        synchronized (pendingMediaCount) {
-                            if (pendingMediaCount[0] == 0) {
-                                result.success(list);
-                            }
+                        @Override
+                        public void onError(ErrorInfo errorInfo) {
+                            System.err.println("Error retrieving get messages: " + errorInfo.getMessage());
+                            List<Map<String, Object>> errorList = new ArrayList<>();
+                            Map<String, Object> messagesMap = new HashMap<>();
+                            messagesMap.put("status", Strings.failed);
+                            errorList.add(messagesMap);
+                            result.success(errorList);
                         }
-                    }
-
-                    @Override
-                    public void onError(ErrorInfo errorInfo) {
-                        System.err.println("Error retrieving get messages: " + errorInfo.getMessage());
-                        List<Map<String, Object>> list = new ArrayList<>();
-                        Map<String, Object> messagesMap = new HashMap<>();
-                        messagesMap.put("status", Strings.failed);
-                        list.add(messagesMap);
-                        result.success(list);
-                        //result.error("MESSAGE_RETRIEVAL_ERROR", errorInfo.getMessage(), null);
-                    }
-                }); } catch (IllegalStateException e) {
+                    }); } catch (IllegalStateException e) {
                     System.out.println("getAllMessages: conversation not synced: " + e.getMessage());
-                    result.success(list);
+                    result.success(new ArrayList<>(list));
                 }
             }
 
             @Override
             public void onError(ErrorInfo errorInfo) {
                 System.err.println("Error retrieving conversation: " + errorInfo.getMessage());
-                List<Map<String, Object>> list = new ArrayList<>();
+                List<Map<String, Object>> errorList = new ArrayList<>();
                 Map<String, Object> messagesMap = new HashMap<>();
                 messagesMap.put("status", Strings.failed);
-                list.add(messagesMap);
-                result.success(list);
-                //result.error("CONVERSATION_RETRIEVAL_ERROR", errorInfo.getMessage(), null);
+                errorList.add(messagesMap);
+                result.success(errorList);
             }
         });
     }
@@ -848,8 +892,7 @@ public class ConversationHandler {
                     @Override
                     public void onSuccess(Message message) {
                         System.err.println("Message retrieved successfully. Message: " + message + " Body: " + message.getBody());
-
-                        //new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        
                         conversation.removeMessage(message, new StatusListener() {
                             @Override
                             public void onSuccess() {
@@ -863,7 +906,6 @@ public class ConversationHandler {
                                 result.success(Strings.failed);
                             }
                         });
-                        //}, 2000); // Delay of 2 seconds (2000 milliseconds)
                     }
 
                     @Override
@@ -939,8 +981,17 @@ public class ConversationHandler {
         });
     }
 
+    
+    public static void initializeConversationClient(String accessToken, MethodChannel.Result result, ClientInterface clientListener) {
+        resetMessageTracking();
+        clientInterface = clientListener;
+        if (clientListener instanceof MessageInterface) {
+            messageInterface = (MessageInterface) clientListener;
+        }
+        if (clientListener instanceof AccessTokenInterface) {
+            accessTokenInterface = (AccessTokenInterface) clientListener;
+        }
 
-    public static void initializeConversationClient(String accessToken, MethodChannel.Result result, ClientInterface clientInterface) {
         ConversationsClient.Properties props = ConversationsClient.Properties.newBuilder().createProperties();
         ConversationsClient.create(flutterPluginBinding.getApplicationContext(), accessToken, props, new CallbackListener<ConversationsClient>() {
             @Override
@@ -990,6 +1041,7 @@ public class ConversationHandler {
 
                     @Override
                     public void onClientSynchronization(ConversationsClient.SynchronizationStatus synchronizationStatus) {
+                        clientSyncStatus = synchronizationStatus;
                         if (TwilioConversationSdkPlugin.enableLogging) {
                             System.out.println("onClientSynchronization synchronizationStatus->" + synchronizationStatus.getValue());
                         }
@@ -1071,6 +1123,32 @@ public class ConversationHandler {
         });
     }
 
+    public static void resetMessageTracking() {
+        if (conversationClient != null) {
+            for (Map.Entry<String, ConversationListener> entry : activeConversationListeners.entrySet()) {
+                String key = entry.getKey();
+                ConversationListener listener = entry.getValue();
+                conversationClient.getConversation(key, new CallbackListener<Conversation>() {
+                    @Override
+                    public void onSuccess(Conversation conversation) {
+                        conversation.removeListener(listener);
+                    }
+                });
+            }
+        }
+        activeConversationListeners.clear();
+        emittedMessageSids.clear();
+    }
+
+    public static void shutdownClient() {
+        resetMessageTracking();
+        clientSyncStatus = null;
+        if (conversationClient != null) {
+            conversationClient.shutdown();
+            conversationClient = null;
+        }
+    }
+
     /// Get participants from the specific conversation #
     public static void getParticipants(String conversationId, MethodChannel.Result result) {
         conversationClient.getConversation(conversationId, new CallbackListener<Conversation>() {
@@ -1107,11 +1185,11 @@ public class ConversationHandler {
             @Override
             public void onSuccess(Conversation conversation) {
                 List<Participant> participantList = conversation.getParticipantsList();
-                List<Map<String, Object>> participants = new ArrayList<>();
+                List<Map<String, Object>> participants = Collections.synchronizedList(new ArrayList<>());
                 AtomicInteger pendingCallbacks = new AtomicInteger(participantList.size());
 
                 if (participantList.isEmpty()) {
-                    result.success(participants);
+                    result.success(new ArrayList<>(participants));
                     return;
                 }
 
@@ -1125,7 +1203,7 @@ public class ConversationHandler {
                             fillParticipantDetails(participant, participantMap);
                             participants.add(participantMap);
                             if (pendingCallbacks.decrementAndGet() == 0) {
-                                result.success(participants);
+                                result.success(new ArrayList<>(participants));
                             }
                         }
 
@@ -1134,7 +1212,7 @@ public class ConversationHandler {
                             fillParticipantDetails(participant, participantMap);
                             participants.add(participantMap);
                             if (pendingCallbacks.decrementAndGet() == 0) {
-                                result.success(participants);
+                                result.success(new ArrayList<>(participants));
                             }
                         }
                     });
